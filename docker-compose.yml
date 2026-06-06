@@ -1,0 +1,56 @@
+services:
+  rsshub:
+    image: diygod/rsshub:latest
+    container_name: x-monitor-rsshub
+    restart: unless-stopped
+    ports:
+      - "1200:1200"
+    environment:
+      # Twitter认证 - 必须配置auth_token才能拉取推文
+      # 获取方式: 登录twitter.com → F12 → Application → Cookies → auth_token
+      TWITTER_AUTH_TOKEN: ${TWITTER_AUTH_TOKEN:-}
+      # 备选: 使用API Key
+      TWITTER_API_KEY: ${TWITTER_API_KEY:-}
+      TWITTER_API_KEY_SECRET: ${TWITTER_API_KEY_SECRET:-}
+      TWITTER_ACCESS_TOKEN: ${TWITTER_ACCESS_TOKEN:-}
+      TWITTER_ACCESS_TOKEN_SECRET: ${TWITTER_ACCESS_TOKEN_SECRET:-}
+      # 代理 (国内VPS必须配置)
+      PROXY_URI: ${PROXY_URI:-}
+      # 请求配置
+      REQUEST_TIMEOUT: 60000
+      CACHE_EXPIRE: 300
+      CACHE_CONTENT_EXPIRE: 3600
+    volumes:
+      - rsshub-data:/app/data
+    # 如需代理
+    # network_mode: host
+
+  # X监控推送服务
+  monitor:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: x-monitor-push
+    restart: unless-stopped
+    depends_on:
+      - rsshub
+    environment:
+      - RSSHUB_URL=http://rsshub:1200
+      - MONITOR_USERS=${MONITOR_USERS:-realDonaldTrump}
+      - POLL_INTERVAL=${POLL_INTERVAL:-300}
+      - PUSH_TYPE=${PUSH_TYPE:-serverchan}
+      - SERVERCHAN_KEY=${SERVERCHAN_KEY:-}
+      - WXPUSHER_TOKEN=${WXPUSHER_TOKEN:-}
+      - WXPUSHER_UID=${WXPUSHER_UID:-}
+      - AI_ANALYSIS=${AI_ANALYSIS:-false}
+      - DEEPSEEK_API_KEY=${DEEPSEEK_API_KEY:-}
+      - DEEPSEEK_BASE_URL=${DEEPSEEK_BASE_URL:-https://api.deepseek.com/v1}
+      - DEEPSEEK_MODEL=${DEEPSEEK_MODEL:-deepseek-chat}
+      - PROXY_URL=${PROXY_URL:-}
+      - KEYWORDS=${KEYWORDS:-}
+    volumes:
+      - monitor-data:/app/data
+
+volumes:
+  rsshub-data:
+  monitor-data:

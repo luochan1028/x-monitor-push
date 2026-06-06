@@ -1,0 +1,22 @@
+[Unit]
+Description=X Account Monitor & WeChat Push Service
+After=network.target docker.service
+Requires=docker.service
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/opt/x-monitor-push
+ExecStart=/usr/bin/python3 main.py
+Restart=always
+RestartSec=30
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+EnvironmentFile=/opt/x-monitor-push/.env
+
+# 日志
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=x-monitor-push
+
+[Install]
+WantedBy=multi-user.target
