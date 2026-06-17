@@ -50,15 +50,33 @@ def init_db():
     conn.close()
 
 
-def _generate_tweet_id(username: str, link: str, published: str) -> str:
-    """根据推文特征生成唯一ID"""
-    raw = f"{username}|{link}|{published}"
+def _generate_tweet_id(username: str, link: str, published: str, original_id: str = "") -> str:
+    """
+    根据推文特征生成唯一ID
+
+    优先使用 original_id（推文的X平台数字ID），最可靠
+    其次使用 link（推文URL含数字ID）
+    最后回退到 username|link|published
+    """
+    # 优先用原始ID（X平台的推文数字ID，全局唯一）
+    if original_id:
+        return f"id_{original_id}"
+
+    # 从link中提取推文ID（URL格式: https://x.com/user/status/1234567890）
+    if link:
+        import re
+        m = re.search(r'/status/(\d+)', link)
+        if m:
+            return f"id_{m.group(1)}"
+
+    # 回退：username + link 的哈希（不依赖published，因为时间格式不固定）
+    raw = f"{username}|{link}"
     return hashlib.md5(raw.encode()).hexdigest()[:16]
 
 
-def is_duplicate(username: str, link: str, published: str) -> bool:
+def is_duplicate(username: str, link: str, published: str, original_id: str = "") -> bool:
     """检查推文是否已存在（去重）"""
-    tweet_id = _generate_tweet_id(username, link, published)
+    tweet_id = _generate_tweet_id(username, link, published, original_id)
     conn = get_connection()
     row = conn.execute(
         "SELECT 1 FROM tweets WHERE tweet_id = ?", (tweet_id,)
@@ -75,9 +93,10 @@ def save_tweet(
     summary: str = "",
     ai_analysis: str = "",
     pushed: bool = False,
+    original_id: str = "",
 ) -> str:
     """保存推文记录，返回tweet_id"""
-    tweet_id = _generate_tweet_id(username, link, published)
+    tweet_id = _generate_tweet_id(username, link, published, original_id)
     conn = get_connection()
     try:
         conn.execute(

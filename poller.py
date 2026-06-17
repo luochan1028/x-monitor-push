@@ -139,10 +139,18 @@ def fetch_truth_posts(username: str = "realDonaldTrump", max_items: int = 10) ->
 
 SYNDICATION_BASE_URL = "https://syndication.twitter.com/srv/timeline-profile/screen-name"
 
+# Nitter 镜像列表（Syndication API 失败时的备选数据源）
+NITTER_INSTANCES = [
+    "https://nitter.net",
+    "https://nitter.privacydev.net",
+    "https://nitter.poast.org",
+]
+
 # 全局限流状态：记录上次请求时间，避免频繁触发429
 _last_syndication_request_time = 0.0
-_SYNDICATION_MIN_INTERVAL = 10.0  # 同一IP两次请求最小间隔（秒）
+_SYNDICATION_MIN_INTERVAL = 5.0  # 降低到5秒间隔（原10秒太慢，8账号要70秒）
 _syndication_rate_limited_until = 0.0  # 429限流恢复时间戳
+_syndication_consecutive_failures = 0  # 连续失败计数，超过阈值自动降级
 
 
 def _extract_tweets_from_syndication(data: dict, username: str, max_items: int = 10) -> list[TweetItem]:
@@ -276,6 +284,90 @@ def fetch_twitter_syndication(username: str, max_items: int = 10) -> list[TweetI
     return tweets
 
 
+# ==================== Nitter 备选方案 ====================
+
+def _parse_nitter_date(date_str: str) -> str:
+    """将 Nitter 的时间格式标准化"""
+    from datetime import datetime, timezone
+    # Nitter 格式: "Jan 15, 2024 · 10:30 AM UTC"
+    try:
+        dt = datetime.strptime(date_str.strip(), "%b %d, %Y · %I:%M %p %Z")
+        return dt.strftime("%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return date_str
+
+
+def fetch_from_nitter(username: str, max_items: int = 10) -> list[TweetItem]:
+    """
+    从 Nitter 镜像拉取推文（Syndication API 失败时的备选方案）
+
+    ✅ 无需 token
+    原理：Nitter 是 Twitter 的开源前端镜像，可直接解析 HTML
+    """
+    for base_url in NITTER_INSTANCES:
+        url = f"{base_url}/{username}"
+        logger.info(f"🔍 尝试 Nitter 镜像: {url}")
+
+        try:
+            with httpx.Client(timeout=15, follow_redirects=True) as client:
+                resp = client.get(url, headers={
+                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+                })
+                resp.raise_for_status()
+                html = resp.text
+        except Exception as e:
+            logger.debug(f"Nitter {base_url} 失败: {e}")
+            continue
+
+        # 解析推文
+        tweets = []
+        # Nitter 的推文在 .timeline-item 中
+        items = re.findall(
+            r'<div class="timeline-item[^"]*">(.*?)</div>\s*(?=<div class="timeline-item|<div class="timeline-footer)',
+            html, re.DOTALL
+        )
+
+        for item in items[:max_items]:
+            # 提取推文文本
+            text_match = re.search(
+                r'<div class="tweet-content[^"]*"[^>]*>(.*?)</div>',
+                item, re.DOTALL
+            )
+            text = ""
+            if text_match:
+                text = re.sub(r'<[^>]+>', '', text_match.group(1)).strip()
+
+            # 提取链接
+            link_match = re.search(r'href="(/[^/]+/status/(\d+))"', item)
+            link = ""
+            tweet_id = ""
+            if link_match:
+                link = f"https://x.com/{username}/status/{link_match.group(2)}"
+                tweet_id = link_match.group(2)
+
+            # 提取时间
+            time_match = re.search(r'<span class="tweet-date"[^>]*><a[^>]*title="([^"]+)"', item)
+            published = _parse_nitter_date(time_match.group(1)) if time_match else ""
+
+            if text and link:
+                tweets.append(TweetItem(
+                    username=username,
+                    title=text[:200],
+                    link=link,
+                    published=published,
+                    summary=text,
+                    author=username,
+                    original_id=tweet_id,
+                ))
+
+        if tweets:
+            logger.info(f"✅ Nitter 拉取到 {len(tweets)} 条推文 @{username}")
+            return tweets
+
+    logger.warning(f"⚠️ 所有 Nitter 镜像均失败 @{username}")
+    return []
+
+
 # ==================== RSSHub Twitter 备选方案 ====================
 
 def build_rss_url(username: str) -> str:
@@ -371,7 +463,8 @@ def fetch_all_monitored() -> dict[str, list[TweetItem]]:
     数据源路由策略：
     1. 川普相关账号 → Truth Social RSS（零token）
     2. 其他 Twitter 账号 → Syndication API（零token）
-    3. 如果 Syndication 失败 → RSSHub（需要token）
+    3. Syndication 失败 → Nitter 镜像（零token备选）
+    4. Nitter 也失败 → RSSHub（需要token）
 
     Returns:
         {username: [TweetItem, ...]}
@@ -387,9 +480,14 @@ def fetch_all_monitored() -> dict[str, list[TweetItem]]:
                 # 其他账号 → Syndication API（零token优先）
                 posts = fetch_twitter_syndication(username)
 
-                # Syndication 失败时，回退到 RSSHub（如果有token）
+                # Syndication 失败 → Nitter 镜像备选
+                if not posts:
+                    logger.info(f"🔄 Syndication 失败，尝试 Nitter 镜像 @{username}")
+                    posts = fetch_from_nitter(username)
+
+                # Nitter 也失败 → RSSHub（如果有token）
                 if not posts and Config.TWITTER_AUTH_TOKEN:
-                    logger.info(f"🔄 Syndication 失败，尝试 RSSHub 备选 @{username}")
+                    logger.info(f"🔄 Nitter 失败，尝试 RSSHub 备选 @{username}")
                     posts = fetch_twitter_tweets(username)
 
             results[username] = posts

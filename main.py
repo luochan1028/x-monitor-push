@@ -57,8 +57,8 @@ def process_tweets(tweets_map: dict[str, list[TweetItem]]) -> dict:
         stats["total_fetched"] += len(tweets)
 
         for tweet in tweets:
-            # 1. 去重检查
-            if is_duplicate(username, tweet.link, tweet.published):
+            # 1. 去重检查（优先用推文ID去重，避免时间格式不一致导致重复）
+            if is_duplicate(username, tweet.link, tweet.published, tweet.original_id):
                 stats["duplicates"] += 1
                 continue
 
@@ -74,6 +74,7 @@ def process_tweets(tweets_map: dict[str, list[TweetItem]]) -> dict:
                 summary=tweet.summary,
                 ai_analysis=result.analysis,
                 pushed=False,
+                original_id=tweet.original_id,
             )
 
             # 4. 按优先级决定是否推送
