@@ -141,16 +141,23 @@ SYNDICATION_BASE_URL = "https://syndication.twitter.com/srv/timeline-profile/scr
 
 # Nitter 镜像列表（Syndication API 失败时的备选数据源）
 NITTER_INSTANCES = [
-    "https://nitter.net",
-    "https://nitter.privacydev.net",
+    "https://nitter.cz",
     "https://nitter.poast.org",
+    "https://nitter.net",
 ]
 
-# 全局限流状态：记录上次请求时间，避免频繁触发429
+# 公共 RSSHub 实例（不需要自建，用于备选）
+PUBLIC_RSSHUB_INSTANCES = [
+    "https://rsshub.app",
+]
+
+# 全局限流状态
 _last_syndication_request_time = 0.0
-_SYNDICATION_MIN_INTERVAL = 5.0  # 降低到5秒间隔（原10秒太慢，8账号要70秒）
+_SYNDICATION_MIN_INTERVAL = 5.0  # 请求间隔5秒
 _syndication_rate_limited_until = 0.0  # 429限流恢复时间戳
-_syndication_consecutive_failures = 0  # 连续失败计数，超过阈值自动降级
+# 关键策略：一轮轮询中一旦遇到429，本轮所有后续账号跳过Syndication
+# 避免反复触发429加重IP限流，等下一轮再试
+_syndication_skip_this_round = False  # 本轮是否跳过Syndication
 
 
 def _extract_tweets_from_syndication(data: dict, username: str, max_items: int = 10) -> list[TweetItem]:
@@ -206,9 +213,10 @@ def fetch_twitter_syndication(username: str, max_items: int = 10) -> list[TweetI
     ✅ 无需 token、无需代理
     原理：抓取 Twitter 嵌入式 timeline 页面，从 __NEXT_DATA__ JSON 提取推文
 
-    内置限流保护：
-    - 同一IP两次请求间隔 >= 10秒
-    - 遇到429自动退避15分钟
+    限流策略：
+    - 同一IP两次请求间隔 >= 5秒
+    - 遇到429退避120秒，且本轮所有后续账号跳过Syndication
+    - 避免反复触发429加重IP限流
 
     Args:
         username: Twitter 用户名（不含@）
@@ -217,15 +225,20 @@ def fetch_twitter_syndication(username: str, max_items: int = 10) -> list[TweetI
     Returns:
         推文列表
     """
-    global _last_syndication_request_time, _syndication_rate_limited_until
+    global _last_syndication_request_time, _syndication_rate_limited_until, _syndication_skip_this_round
     import time
 
     now = time.time()
 
+    # 本轮已触发429，跳过所有后续Syndication请求
+    if _syndication_skip_this_round:
+        logger.info(f"⏭️ 本轮Syndication已限流，跳过 @{username}（下轮再试）")
+        return []
+
     # 检查是否在限流窗口内
     if now < _syndication_rate_limited_until:
         remaining = int(_syndication_rate_limited_until - now)
-        logger.warning(f"⚠️ Syndication API 限流中，还需等待 {remaining}秒 @{username}")
+        logger.warning(f"⚠️ Syndication API 限流中，还需等待 {remaining}秒 @{username}，跳过")
         return []
 
     # 保证请求间隔
@@ -254,10 +267,13 @@ def fetch_twitter_syndication(username: str, max_items: int = 10) -> list[TweetI
             # 使用 x-rate-limit-reset 头精确计算退避时间
             reset_ts = e.response.headers.get("x-rate-limit-reset")
             if reset_ts:
-                _syndication_rate_limited_until = int(reset_ts) + 5  # 加5秒缓冲
+                wait_time = int(reset_ts) - int(time.time()) + 5
+                _syndication_rate_limited_until = time.time() + min(max(wait_time, 30), 180)
             else:
-                _syndication_rate_limited_until = time.time() + 900  # 默认15分钟
-            logger.warning(f"⚠️ Syndication API 429限流 @{username}，退避至 {time.strftime('%H:%M:%S', time.localtime(_syndication_rate_limited_until))}")
+                _syndication_rate_limited_until = time.time() + 180  # 默认3分钟
+            # 关键：本轮所有后续账号跳过Syndication，避免反复触发429
+            _syndication_skip_this_round = True
+            logger.warning(f"⚠️ Syndication API 429限流 @{username}，退避至 {time.strftime('%H:%M:%S', time.localtime(_syndication_rate_limited_until))}，本轮跳过所有Syndication请求")
         else:
             logger.error(f"❌ Syndication API 请求失败 @{username} [{e.response.status_code}]")
         return []
@@ -319,37 +335,47 @@ def fetch_from_nitter(username: str, max_items: int = 10) -> list[TweetItem]:
             logger.debug(f"Nitter {base_url} 失败: {e}")
             continue
 
-        # 解析推文
+        if not html or len(html) < 500:
+            logger.debug(f"Nitter {base_url} 返回内容过少，可能已失效")
+            continue
+
+        # 解析推文 — 适配多种 Nitter HTML 结构
         tweets = []
-        # Nitter 的推文在 .timeline-item 中
+
+        # 方式1: 标准 Nitter 格式 (.timeline-item)
         items = re.findall(
-            r'<div class="timeline-item[^"]*">(.*?)</div>\s*(?=<div class="timeline-item|<div class="timeline-footer)',
+            r'<div class="timeline-item[^"]*">(.*?)(?=<div class="timeline-item|<div class="timeline-footer|$)',
             html, re.DOTALL
         )
 
         for item in items[:max_items]:
-            # 提取推文文本
-            text_match = re.search(
-                r'<div class="tweet-content[^"]*"[^>]*>(.*?)</div>',
-                item, re.DOTALL
-            )
+            # 提取推文文本 — 多种class名兼容
             text = ""
-            if text_match:
-                text = re.sub(r'<[^>]+>', '', text_match.group(1)).strip()
+            for pattern in [
+                r'<div class="tweet-content[^"]*"[^>]*>(.*?)</div>',
+                r'<div class="post-body[^"]*"[^>]*>.*?<div[^>]*>(.*?)</div>',
+                r'<p class="tweet-content[^"]*"[^>]*>(.*?)</p>',
+            ]:
+                text_match = re.search(pattern, item, re.DOTALL)
+                if text_match:
+                    text = re.sub(r'<[^>]+>', '', text_match.group(1)).strip()
+                    break
 
-            # 提取链接
-            link_match = re.search(r'href="(/[^/]+/status/(\d+))"', item)
+            # 提取链接和推文ID
             link = ""
             tweet_id = ""
+            link_match = re.search(r'href="(/[^/]+/status/(\d+))"', item)
             if link_match:
                 link = f"https://x.com/{username}/status/{link_match.group(2)}"
                 tweet_id = link_match.group(2)
 
             # 提取时间
-            time_match = re.search(r'<span class="tweet-date"[^>]*><a[^>]*title="([^"]+)"', item)
-            published = _parse_nitter_date(time_match.group(1)) if time_match else ""
+            published = ""
+            time_match = re.search(r'title="([^"]+)"[^>]*>\s*<span', item)
+            if time_match:
+                published = _parse_nitter_date(time_match.group(1))
 
-            if text and link:
+            if text and tweet_id:
                 tweets.append(TweetItem(
                     username=username,
                     title=text[:200],
@@ -361,10 +387,69 @@ def fetch_from_nitter(username: str, max_items: int = 10) -> list[TweetItem]:
                 ))
 
         if tweets:
-            logger.info(f"✅ Nitter 拉取到 {len(tweets)} 条推文 @{username}")
+            logger.info(f"✅ Nitter 拉取到 {len(tweets)} 条推文 @{username} ({base_url})")
             return tweets
 
     logger.warning(f"⚠️ 所有 Nitter 镜像均失败 @{username}")
+    return []
+
+
+def fetch_from_public_rsshub(username: str, max_items: int = 10) -> list[TweetItem]:
+    """
+    从公共 RSSHub 实例拉取推文（备选方案，无需自建）
+
+    ✅ 无需 token（使用公共实例）
+    """
+    for base_url in PUBLIC_RSSHUB_INSTANCES:
+        url = f"{base_url}/twitter/user/{username}"
+        logger.info(f"🔍 尝试公共 RSSHub: {url}")
+
+        proxy_kwargs = {}
+        if Config.PROXY_URL:
+            proxy_kwargs["proxy"] = Config.PROXY_URL
+
+        try:
+            with httpx.Client(timeout=20, follow_redirects=True, **proxy_kwargs) as client:
+                resp = client.get(url, headers={
+                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+                })
+                resp.raise_for_status()
+                feed_content = resp.text
+        except Exception as e:
+            logger.debug(f"公共RSSHub {base_url} 失败: {e}")
+            continue
+
+        feed = feedparser.parse(feed_content)
+        if feed.bozo and not feed.entries:
+            continue
+
+        if not feed.entries:
+            continue
+
+        tweets = []
+        for entry in feed.entries[:max_items]:
+            link = entry.get("link", "")
+            # 从link提取推文ID
+            tweet_id = ""
+            id_match = re.search(r'/status/(\d+)', link)
+            if id_match:
+                tweet_id = id_match.group(1)
+
+            tweets.append(TweetItem(
+                username=username,
+                title=entry.get("title", ""),
+                link=link,
+                published=entry.get("published", entry.get("updated", "")),
+                summary=entry.get("summary", entry.get("description", "")),
+                author=entry.get("author", username),
+                original_id=tweet_id,
+            ))
+
+        if tweets:
+            logger.info(f"✅ 公共RSSHub 拉取到 {len(tweets)} 条推文 @{username}")
+            return tweets
+
+    logger.warning(f"⚠️ 公共 RSSHub 也失败 @{username}")
     return []
 
 
@@ -460,15 +545,18 @@ def fetch_all_monitored() -> dict[str, list[TweetItem]]:
     """
     拉取所有监控用户的最新帖文
 
-    数据源路由策略：
+    数据源路由策略（四级降级）：
     1. 川普相关账号 → Truth Social RSS（零token）
     2. 其他 Twitter 账号 → Syndication API（零token）
     3. Syndication 失败 → Nitter 镜像（零token备选）
-    4. Nitter 也失败 → RSSHub（需要token）
+    4. Nitter 也失败 → 公共 RSSHub（零token）
+    5. 全部失败 → 自建 RSSHub（需要token）
 
     Returns:
         {username: [TweetItem, ...]}
     """
+    global _syndication_skip_this_round
+    _syndication_skip_this_round = False  # 每轮重置Syndication跳过标志
     results = {}
 
     for username in Config.MONITOR_USERS:
@@ -485,9 +573,14 @@ def fetch_all_monitored() -> dict[str, list[TweetItem]]:
                     logger.info(f"🔄 Syndication 失败，尝试 Nitter 镜像 @{username}")
                     posts = fetch_from_nitter(username)
 
-                # Nitter 也失败 → RSSHub（如果有token）
+                # Nitter 也失败 → 公共 RSSHub（零token）
+                if not posts:
+                    logger.info(f"🔄 Nitter 失败，尝试公共 RSSHub @{username}")
+                    posts = fetch_from_public_rsshub(username)
+
+                # 公共 RSSHub 也失败 → 自建 RSSHub（如果有token）
                 if not posts and Config.TWITTER_AUTH_TOKEN:
-                    logger.info(f"🔄 Nitter 失败，尝试 RSSHub 备选 @{username}")
+                    logger.info(f"🔄 公共 RSSHub 失败，尝试自建 RSSHub @{username}")
                     posts = fetch_twitter_tweets(username)
 
             results[username] = posts
