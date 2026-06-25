@@ -65,6 +65,15 @@ class Config:
     # 推送优先级阈值: high=只推重大 / medium=推重大+有影响(默认) / low=全部推送
     PUSH_PRIORITY: str = os.getenv("PUSH_PRIORITY", "medium")
 
+    # 每日推送上限（默认20条）
+    MAX_DAILY_PUSH: int = int(os.getenv("MAX_DAILY_PUSH", "20"))
+
+    # 自动切换high模式阈值（当日推送超过此数后自动只推high）
+    AUTO_HIGH_THRESHOLD: int = int(os.getenv("AUTO_HIGH_THRESHOLD", "15"))
+
+    # 用户推送冷却时间（分钟），同一用户连续推文至少间隔此时间
+    USER_COOLDOWN_MINUTES: int = int(os.getenv("USER_COOLDOWN_MINUTES", "30"))
+
     @classmethod
     def validate(cls) -> list[str]:
         """校验配置完整性，返回错误列表"""
